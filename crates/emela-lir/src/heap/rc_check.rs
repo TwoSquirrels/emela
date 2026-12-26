@@ -26,10 +26,10 @@
 use rustc_hash::FxHashMap;
 
 use super::rc::{
-    Bases, Mode, borrowed_param, counted, is_view, landings, suspend_saved, term_consumes,
-    value_uses,
+    Bases, Mode, borrowed_param, counted, has_suspend, is_view, landings, suspend_saved,
+    term_consumes, value_uses,
 };
-use crate::ir::{Function, LabelId, Module, SeqId, Stmt, SwitchOn, Term, VarId};
+use crate::ir::{Function, LabelId, Module, Operand, SeqId, Stmt, SwitchOn, Term, VarId};
 
 /// The messages of the imbalances found in the function.
 pub(crate) fn check(m: &Module, f: &Function) -> Vec<String> {
@@ -40,6 +40,7 @@ pub(crate) fn check(m: &Module, f: &Function) -> Vec<String> {
         scope: Vec::new(),
         slots: Vec::new(),
         labels: FxHashMap::default(),
+        loop_borrowed: Vec::new(),
         errors: Vec::new(),
     };
     let Some(body) = f.body else {
@@ -86,6 +87,8 @@ struct Check<'a> {
     slots: Vec<Slot>,
     /// The slot of each block.
     labels: FxHashMap<LabelId, usize>,
+    /// Stack of borrowed-slot masks for enclosing loops.
+    loop_borrowed: Vec<Vec<bool>>,
     errors: Vec<String>,
 }
 
@@ -229,27 +232,54 @@ impl Check<'_> {
             state = self.stmt(s, tokens, head);
         }
         if let Some(mut tokens) = state {
-            let consumed = term_consumes(f, &seq.term);
-            for v in consumed {
-                self.take(&mut tokens, v, "the terminator consumes");
-            }
             match &seq.term {
-                Term::Yield(_) => self.deliver(yield_to, &tokens),
-                Term::Break { label, .. } => {
-                    let slot = self.labels.get(label).copied();
-                    if slot.is_some() {
-                        self.deliver(slot, &tokens);
+                Term::Recur(args) => {
+                    let borrowed_slots = self.loop_borrowed.last().cloned();
+                    for (k, arg) in args.iter().enumerate() {
+                        let Operand::Var(v) = arg else { continue };
+                        if !counted(f, *v) {
+                            continue;
+                        }
+                        let borrowed = borrowed_slots
+                            .as_deref()
+                            .and_then(|b| b.get(k))
+                            .copied()
+                            .unwrap_or(false);
+                        if borrowed {
+                            if !self.bases.borrows_from_a_borrowed(*v) {
+                                let name = self.name(*v);
+                                self.error(format!(
+                                    "recur passes {name} to a borrowed loop variable without borrowing from a borrowed parameter"
+                                ));
+                            }
+                            self.borrow(&tokens, *v);
+                        } else {
+                            self.take(&mut tokens, *v, "the terminator consumes");
+                        }
                     }
-                }
-                Term::Recur(_) => {
                     if head.is_some() {
                         self.deliver(head, &tokens);
                     }
                 }
-                Term::Return(_) | Term::Fail(_) | Term::Unwind | Term::Defect(..) => {
-                    self.deliver(None, &tokens)
+                term => {
+                    let consumed = term_consumes(f, term);
+                    for v in consumed {
+                        self.take(&mut tokens, v, "the terminator consumes");
+                    }
+                    match term {
+                        Term::Yield(_) => self.deliver(yield_to, &tokens),
+                        Term::Break { label, .. } => {
+                            let slot = self.labels.get(label).copied();
+                            if slot.is_some() {
+                                self.deliver(slot, &tokens);
+                            }
+                        }
+                        Term::Return(_) | Term::Fail(_) | Term::Unwind | Term::Defect(..) => {
+                            self.deliver(None, &tokens)
+                        }
+                        Term::Unreachable | Term::Recur(_) => {}
+                    }
                 }
-                Term::Unreachable => {}
             }
         }
         self.scope.truncate(mark);
@@ -356,16 +386,45 @@ impl Check<'_> {
                 inits,
                 body,
             } => {
-                let consumed = super::rc::operand_vars(f, &inits.iter().collect::<Vec<_>>());
-                for v in consumed {
-                    self.take(&mut tokens, v, "a loop's initial value consumes");
+                let inner_borrowed: Vec<bool> =
+                    vars.iter().map(|v| f.borrowed_loops.contains(v)).collect();
+                if inner_borrowed.iter().any(|&b| b) && has_suspend(f, *body) {
+                    self.error("borrowed loop variable cannot cross a suspension point".into());
+                }
+                for ((&v, init), &borrowed) in vars.iter().zip(inits).zip(&inner_borrowed) {
+                    if borrowed {
+                        if !counted(f, v) {
+                            let name = self.name(v);
+                            self.error(format!("borrowed loop variable {name} is not counted"));
+                        } else if !self.bases.borrows_from_a_borrowed(v) {
+                            let name = self.name(v);
+                            self.error(format!(
+                                "borrowed loop variable {name} does not borrow from a borrowed parameter"
+                            ));
+                        }
+                        if let Operand::Var(x) = init
+                            && counted(f, *x)
+                        {
+                            self.borrow(&tokens, *x);
+                        }
+                    } else if let Operand::Var(x) = init
+                        && counted(f, *x)
+                    {
+                        self.take(&mut tokens, *x, "a loop's initial value consumes");
+                    }
                 }
                 let exit = self.new_slot();
                 let at_head = self.new_slot();
                 let outer: Vec<i32> = self.scope.iter().map(|v| tokens[ix(*v)]).collect();
                 self.slots[at_head].expected = Some(outer);
-                let defs: Vec<(VarId, i32)> = vars.iter().map(|&v| (v, 1)).collect();
+                let defs: Vec<(VarId, i32)> = vars
+                    .iter()
+                    .zip(&inner_borrowed)
+                    .map(|(&v, &b)| (v, i32::from(!b)))
+                    .collect();
+                self.loop_borrowed.push(inner_borrowed);
                 self.seq_with(*body, tokens.clone(), &defs, Some(exit), Some(at_head));
+                self.loop_borrowed.pop();
                 self.after(exit, tokens, *dst)
             }
             Stmt::Protect { .. } => {

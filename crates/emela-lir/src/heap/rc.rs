@@ -124,6 +124,33 @@ pub(crate) fn is_view(f: &Function, v: &Value) -> bool {
     view_base(f, v).is_some()
 }
 
+/// Whether a suspension point occurs anywhere in `seq` (including nested compound statements and
+/// landings).
+pub(crate) fn has_suspend(f: &Function, seq: SeqId) -> bool {
+    f.seqs[seq].stmts.iter().any(|&s| {
+        let stmt = &f.stmts[s];
+        let suspends = matches!(
+            stmt,
+            Stmt::Let {
+                on_suspend: Some(_),
+                ..
+            } | Stmt::Let {
+                value: Value::Call { suspends: true, .. }
+                    | Value::Fiber { .. }
+                    | Value::Runtime {
+                        op: RuntimeOp::Yield | RuntimeOp::YieldPerform,
+                        ..
+                    },
+                ..
+            }
+        );
+        suspends
+            || super::suspend::children(stmt)
+                .into_iter()
+                .any(|c| has_suspend(f, c))
+    })
+}
+
 /// Whether a suspension edge of the function saves `v`: a frame may keep it after the call
 /// returned suspended.
 pub(crate) fn saved_by_a_frame(f: &Function, v: VarId) -> bool {
@@ -163,6 +190,74 @@ pub(crate) struct Bases {
     borrowed: FxHashSet<VarId>,
     /// The base of every counted view variable.
     views: FxHashMap<VarId, VarId>,
+    /// The initial variable of every borrowed loop variable.
+    loop_bases: FxHashMap<VarId, VarId>,
+}
+
+/// The base of every counted view defined in `f`.
+pub(crate) fn view_bases(f: &Function) -> FxHashMap<VarId, VarId> {
+    let mut views = FxHashMap::default();
+    for (_, stmt) in f.stmts.iter() {
+        let Stmt::Let {
+            dst: Some(d),
+            value,
+            ..
+        } = stmt
+        else {
+            continue;
+        };
+        if counted(f, *d)
+            && let Some(base) = view_base(f, value)
+        {
+            views.insert(*d, base);
+        }
+    }
+    views
+}
+
+/// The counted initial variable of each loop variable in `borrowed_loops`.
+pub(crate) fn loop_bases(
+    f: &Function,
+    borrowed_loops: &FxHashSet<VarId>,
+) -> FxHashMap<VarId, VarId> {
+    let mut bases = FxHashMap::default();
+    if borrowed_loops.is_empty() {
+        return bases;
+    }
+    for (_, stmt) in f.stmts.iter() {
+        let Stmt::Loop { vars, inits, .. } = stmt else {
+            continue;
+        };
+        for (&v, init) in vars.iter().zip(inits) {
+            if borrowed_loops.contains(&v)
+                && counted(f, v)
+                && let Operand::Var(base) = init
+                && counted(f, *base)
+            {
+                bases.insert(v, *base);
+            }
+        }
+    }
+    bases
+}
+
+/// Whether `v` reaches a variable in `roots` by following `views` and `loop_bases`.
+pub(crate) fn borrows_from_roots(
+    mut v: VarId,
+    roots: &FxHashSet<VarId>,
+    views: &FxHashMap<VarId, VarId>,
+    loop_bases: &FxHashMap<VarId, VarId>,
+) -> bool {
+    for _ in 0..=views.len() + loop_bases.len() {
+        if roots.contains(&v) {
+            return true;
+        }
+        match views.get(&v).or_else(|| loop_bases.get(&v)) {
+            Some(&base) => v = base,
+            None => return false,
+        }
+    }
+    false
 }
 
 impl Bases {
@@ -173,42 +268,18 @@ impl Bases {
             .copied()
             .filter(|&p| borrowed_param(f, p) && !saved_by_a_frame(f, p))
             .collect();
-        let mut views = FxHashMap::default();
-        for (_, stmt) in f.stmts.iter() {
-            let Stmt::Let {
-                dst: Some(d),
-                value,
-                ..
-            } = stmt
-            else {
-                continue;
-            };
-            if !counted(f, *d) {
-                continue;
-            }
-            if let Some(base) = view_base(f, value) {
-                views.insert(*d, base);
-            }
+        Bases {
+            borrowed,
+            views: view_bases(f),
+            loop_bases: loop_bases(f, &f.borrowed_loops),
         }
-        Bases { borrowed, views }
     }
 
-    /// Whether `v` borrows its value from a borrowed parameter: the parameter itself, or a view
-    /// read out of it (directly, or through other views such as a field of a capture).
+    /// Whether `v` borrows its value from a borrowed parameter: the parameter itself, a borrowed
+    /// loop variable backed by one, or a view read out of either (directly, or through other
+    /// views and borrowed loop variables).
     pub(crate) fn borrows_from_a_borrowed(&self, v: VarId) -> bool {
-        let mut cur = v;
-        // A view's base is defined before it, so a chain is no longer than the variables of the
-        // function.
-        for _ in 0..=self.views.len() {
-            if self.borrowed.contains(&cur) {
-                return true;
-            }
-            match self.views.get(&cur) {
-                Some(&base) => cur = base,
-                None => return false,
-            }
-        }
-        false
+        borrows_from_roots(v, &self.borrowed, &self.views, &self.loop_bases)
     }
 
     /// The base of `v`, if it is a view: the variable whose owner keeps its value alive.
@@ -421,6 +492,8 @@ struct Counter<'a> {
     after_label: FxHashMap<LabelId, Set>,
     /// The owned variables wanted after each block, during the rewrite.
     label_target: FxHashMap<LabelId, Set>,
+    /// Stack of borrowed-slot masks for enclosing loops, during the rewrite.
+    loop_borrowed: Vec<Vec<bool>>,
 }
 
 fn ix<T>(id: la_arena::Idx<T>) -> usize {
@@ -435,6 +508,7 @@ impl<'a> Counter<'a> {
             heads: FxHashMap::default(),
             after_label: FxHashMap::default(),
             label_target: FxHashMap::default(),
+            loop_borrowed: Vec::new(),
         };
         let body = f.body.expect("a function with a body");
         let live = c.live_seq(f, body, &Set::default(), None);
@@ -723,7 +797,24 @@ impl<'a> Counter<'a> {
             Term::Unreachable => None,
         };
         if let Some(target) = target {
-            let consumed = term_consumes(f, &term);
+            let loop_borrowed = self.loop_borrowed.last().map(Vec::as_slice);
+            let consumed = match &term {
+                Term::Recur(args) => args
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, _)| {
+                        !loop_borrowed
+                            .and_then(|b| b.get(k))
+                            .copied()
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|(_, o)| match o {
+                        Operand::Var(v) if counted(f, *v) => Some(*v),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => term_consumes(f, &term),
+            };
             Self::consume(f, &mut owned, &consumed, &|v| target.contains(&v), &mut out);
             Self::drop_except(f, &mut owned, &target, &mut out);
         }
@@ -836,14 +927,30 @@ impl<'a> Counter<'a> {
                 vars, inits, body, ..
             } => {
                 let head = self.heads[&s].clone();
-                let consumed = operand_vars(f, &inits.iter().collect::<Vec<_>>());
+                let inner_borrowed: Vec<bool> =
+                    vars.iter().map(|v| f.borrowed_loops.contains(v)).collect();
+                let consumed: Vec<VarId> = vars
+                    .iter()
+                    .zip(inits)
+                    .filter(|(v, _)| !f.borrowed_loops.contains(v))
+                    .filter_map(|(_, o)| match o {
+                        Operand::Var(x) if counted(f, *x) => Some(*x),
+                        _ => None,
+                    })
+                    .collect();
                 Self::consume(f, owned, &consumed, &|v| head.contains(&v), out);
                 Self::drop_except(f, owned, &head, out);
                 let at_head = owned.clone();
                 let target = self.target(&at_head, after, dst);
                 let mut entry = at_head.clone();
-                entry.extend(vars.iter().copied().filter(|&v| counted(f, v)));
+                entry.extend(
+                    vars.iter()
+                        .copied()
+                        .filter(|&v| counted(f, v) && !f.borrowed_loops.contains(&v)),
+                );
+                self.loop_borrowed.push(inner_borrowed);
                 self.seq(f, *body, entry, &target, Some(&at_head));
+                self.loop_borrowed.pop();
                 out.push(s);
                 *owned = target;
                 owned.extend(dst);

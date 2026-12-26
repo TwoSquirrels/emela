@@ -409,11 +409,10 @@ fn action(m: &Module, f: &Function, id: StmtId, v: VarId) -> Action {
                 Action::Borrow
             }
         }
-        Stmt::Loop { inits, .. } => {
-            if inits
-                .iter()
-                .any(|o| matches!(o, Operand::Var(x) if *x == v))
-            {
+        Stmt::Loop { vars, inits, .. } => {
+            if vars.iter().zip(inits).any(|(&lv, o)| {
+                !f.borrowed_loops.contains(&lv) && matches!(o, Operand::Var(x) if *x == v)
+            }) {
                 Action::Consume
             } else {
                 Action::Borrow

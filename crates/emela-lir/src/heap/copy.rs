@@ -355,6 +355,7 @@ pub(crate) fn empty_like(f: &Function) -> Function {
     // The local-base markers are keyed by variable IDs: a copy that keeps the numbering keeps
     // them, like the maps above. `compact` renumbers the variables and remaps them instead.
     out.rc_local_bases = f.rc_local_bases.clone();
+    out.borrowed_loops = f.borrowed_loops.clone();
     out
 }
 
@@ -374,6 +375,11 @@ pub(crate) fn compact(f: &Function) -> Function {
     // reaches is dropped with the variable.
     out.rc_local_bases = f
         .rc_local_bases
+        .iter()
+        .filter_map(|&v| c.vars.get(&v).copied())
+        .collect();
+    out.borrowed_loops = f
+        .borrowed_loops
         .iter()
         .filter_map(|&v| c.vars.get(&v).copied())
         .collect();

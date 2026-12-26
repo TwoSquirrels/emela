@@ -90,10 +90,12 @@
 //!
 //! B6/PR-024: implemented behind the B0/PR-002 API.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use emela_core::Builtin;
 
+use crate::heap::rc::{counted, has_suspend, view_bases};
+use crate::heap::suspend::children;
 use crate::ir::{
     Callee, FnId, Function, Module, OnFail, Operand, RuntimeOp, SeqId, Stmt, StmtId, Term, Value,
     VarId,
@@ -191,24 +193,127 @@ fn borrow_facts(m: &Module) -> Fact<BorrowFacts> {
 /// One round of the fixpoint: which parameters of `f` are borrowable given the current facts of
 /// the functions it calls.
 fn borrowable(m: &Module, f: &Function, facts: &BorrowFacts) -> Vec<bool> {
-    let mut walk = Walk {
-        m,
-        f,
-        facts,
-        blocked: Default::default(),
-    };
-    if let Some(body) = f.body {
-        walk.seq(body);
-    }
-    f.params.iter().map(|p| !walk.blocked.contains(p)).collect()
+    let (blocked, _) = borrowable_loops(m, f, &facts.borrowed_params);
+    f.params.iter().map(|p| !blocked.contains(p)).collect()
 }
 
-/// The parameters of `f` that some use may take ownership of (directly or through a callee).
+/// Computes `(blocked, borrowed_loops)` for `f` given the tentative callee signatures
+/// `borrowed_params`.
+///
+/// A loop variable `v = vars[k]` with counted initial variable `init` is borrowable when:
+/// - the loop body contains no suspension point;
+/// - every `recur` targeting that loop passes at slot `k` either a constant or a variable whose
+///   view chain reaches `v` or `init`;
+/// - no use of `v` consumes or duplicates it (other than that loop's own `recur` at slot `k`,
+///   or an inner borrowable loop variable's initial value).
+///
+/// Monotone in `borrowed_params`: adding a `true` slot can only shrink `blocked` and grow
+/// `borrowed_loops`.
+pub(crate) fn borrowable_loops(
+    m: &Module,
+    f: &Function,
+    borrowed_params: &FxHashMap<FnId, Vec<bool>>,
+) -> (FxHashSet<VarId>, FxHashSet<VarId>) {
+    let Some(body) = f.body else {
+        return (FxHashSet::default(), FxHashSet::default());
+    };
+    let views = view_bases(f);
+    let mut candidates = candidate_loop_vars(f, &views);
+    loop {
+        let mut walk = Walk {
+            m,
+            f,
+            borrowed_params,
+            candidates: &candidates,
+            blocked: FxHashSet::default(),
+        };
+        walk.seq(body, None);
+        let blocked = walk.blocked;
+        let before = candidates.len();
+        candidates.retain(|v| !blocked.contains(v));
+        if candidates.len() == before {
+            return (blocked, candidates);
+        }
+    }
+}
+
+/// Loop variables that structurally preserve reachability from their initial variable across
+/// every `recur` and do not cross a suspension point.
+fn candidate_loop_vars(f: &Function, views: &FxHashMap<VarId, VarId>) -> FxHashSet<VarId> {
+    let mut out = FxHashSet::default();
+    for (_, stmt) in f.stmts.iter() {
+        let Stmt::Loop {
+            vars, inits, body, ..
+        } = stmt
+        else {
+            continue;
+        };
+        if has_suspend(f, *body) {
+            continue;
+        }
+        let mut recurs = Vec::new();
+        collect_recurs(f, *body, &mut recurs);
+        for (k, (&v, init)) in vars.iter().zip(inits).enumerate() {
+            if !counted(f, v) {
+                continue;
+            }
+            let Operand::Var(init_var) = *init else {
+                continue;
+            };
+            if !counted(f, init_var) {
+                continue;
+            }
+            let inductive = recurs.iter().all(|args| match args.get(k) {
+                Some(Operand::Const(_)) => true,
+                Some(Operand::Var(u)) => counted(f, *u) && reaches_either(views, *u, v, init_var),
+                None => false,
+            });
+            if inductive {
+                out.insert(v);
+            }
+        }
+    }
+    out
+}
+
+/// Collects the argument lists of every `Term::Recur` targeting the loop whose body is `seq`
+/// (not descending into nested loops).
+fn collect_recurs<'a>(f: &'a Function, seq: SeqId, out: &mut Vec<&'a [Operand]>) {
+    let s = &f.seqs[seq];
+    for &id in &s.stmts {
+        let stmt = &f.stmts[id];
+        if !matches!(stmt, Stmt::Loop { .. }) {
+            for c in children(stmt) {
+                collect_recurs(f, c, out);
+            }
+        }
+    }
+    if let Term::Recur(args) = &s.term {
+        out.push(args);
+    }
+}
+
+/// Whether the view chain starting at `u` reaches `a` or `b`.
+fn reaches_either(views: &FxHashMap<VarId, VarId>, mut u: VarId, a: VarId, b: VarId) -> bool {
+    for _ in 0..=views.len() {
+        if u == a || u == b {
+            return true;
+        }
+        match views.get(&u) {
+            Some(&base) => u = base,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The variables of `f` that some use may take ownership of (directly or through a callee).
 struct Walk<'a> {
     m: &'a Module,
     f: &'a Function,
-    facts: &'a BorrowFacts,
-    blocked: rustc_hash::FxHashSet<VarId>,
+    borrowed_params: &'a FxHashMap<FnId, Vec<bool>>,
+    candidates: &'a FxHashSet<VarId>,
+    blocked: FxHashSet<VarId>,
 }
 
 impl Walk<'_> {
@@ -221,15 +326,15 @@ impl Walk<'_> {
         }
     }
 
-    fn seq(&mut self, id: SeqId) {
+    fn seq(&mut self, id: SeqId, current_loop: Option<&[VarId]>) {
         let seq = &self.f.seqs[id];
         for &s in &seq.stmts {
-            self.stmt(s);
+            self.stmt(s, current_loop);
         }
-        self.term(&seq.term);
+        self.term(&seq.term, current_loop);
     }
 
-    fn stmt(&mut self, id: StmtId) {
+    fn stmt(&mut self, id: StmtId, current_loop: Option<&[VarId]>) {
         match &self.f.stmts[id] {
             Stmt::Let {
                 value,
@@ -237,7 +342,7 @@ impl Walk<'_> {
                 on_suspend,
                 ..
             } => {
-                self.value(value);
+                self.value(value, current_loop);
                 if let Some(suspend) = on_suspend {
                     // The frame keeps the saved variables after the function returned suspended.
                     for &v in &suspend.saved {
@@ -245,32 +350,39 @@ impl Walk<'_> {
                     }
                 }
                 if let Some(landing) = on_defect {
-                    self.seq(*landing);
+                    self.seq(*landing, current_loop);
                 }
             }
             Stmt::If { then, else_, .. } => {
                 // A condition is a scalar read; the verifier rejects a reference in that position.
-                self.seq(*then);
-                self.seq(*else_);
+                self.seq(*then, current_loop);
+                self.seq(*else_, current_loop);
             }
             Stmt::Switch { cases, default, .. } => {
                 // The scrutinee is read in place.
                 for case in cases {
-                    self.seq(case.body);
+                    self.seq(case.body, current_loop);
                 }
                 if let Some(default) = default {
-                    self.seq(*default);
+                    self.seq(*default, current_loop);
                 }
             }
-            Stmt::Loop { inits, body, .. } => {
-                // A loop variable is rebound by `recur`; the initial values move into it.
-                self.keep(inits);
-                self.seq(*body);
+            Stmt::Loop {
+                vars, inits, body, ..
+            } => {
+                // A candidate loop variable borrows its initial value; owned loop variables take
+                // ownership of theirs.
+                for (&v, init) in vars.iter().zip(inits) {
+                    if !self.candidates.contains(&v) {
+                        self.keep(std::slice::from_ref(init));
+                    }
+                }
+                self.seq(*body, Some(vars));
             }
-            Stmt::Block { body, .. } => self.seq(*body),
+            Stmt::Block { body, .. } => self.seq(*body, current_loop),
             Stmt::Protect { body, cleanup, .. } => {
-                self.seq(*body);
-                self.seq(*cleanup);
+                self.seq(*body, current_loop);
+                self.seq(*cleanup, current_loop);
             }
             // A `dup` makes a second reference, which may outlive the call, and a `drop` gives up
             // a reference the callee would have to own.
@@ -280,15 +392,23 @@ impl Walk<'_> {
         }
     }
 
-    fn term(&mut self, t: &Term) {
+    fn term(&mut self, t: &Term, current_loop: Option<&[VarId]>) {
         match t {
-            // A yielded, broken or recurring value moves to a compound statement's destination or
-            // a loop variable; the rules do not follow it there, so it is not provably a read.
+            // A yielded or broken value moves to a compound statement's destination.
             Term::Yield(Some(v)) | Term::Break { value: Some(v), .. } => {
                 self.keep(std::slice::from_ref(v))
             }
             Term::Yield(None) | Term::Break { value: None, .. } => {}
-            Term::Recur(args) => self.keep(args),
+            Term::Recur(args) => {
+                for (k, arg) in args.iter().enumerate() {
+                    let borrowed = current_loop
+                        .and_then(|vs| vs.get(k))
+                        .is_some_and(|v| self.candidates.contains(v));
+                    if !borrowed {
+                        self.keep(std::slice::from_ref(arg));
+                    }
+                }
+            }
             Term::Return(Some(v)) => self.keep(std::slice::from_ref(v)),
             Term::Return(None) => {}
             Term::Fail(v) | Term::Defect(v, _) => self.keep(std::slice::from_ref(v)),
@@ -296,7 +416,7 @@ impl Walk<'_> {
         }
     }
 
-    fn value(&mut self, v: &Value) {
+    fn value(&mut self, v: &Value, current_loop: Option<&[VarId]>) {
         match v {
             Value::Const(_) | Value::FnRef(_) => {}
             // A primitive operation reads its operands (the strings it compares included).
@@ -310,7 +430,7 @@ impl Walk<'_> {
                 self.call(callee, args);
                 // A failure landing is part of the function.
                 if let Some(OnFail::Handle { body, .. }) = on_fail {
-                    self.seq(*body);
+                    self.seq(*body, current_loop);
                 }
             }
             Value::Builtin { op, args } => {
@@ -405,7 +525,7 @@ impl Walk<'_> {
                     self.keep(args);
                     return;
                 }
-                let params = self.facts.borrowed_params.get(g);
+                let params = self.borrowed_params.get(g);
                 for (i, o) in args.iter().enumerate() {
                     let borrowed = params.is_some_and(|p| p.get(i).copied().unwrap_or(false));
                     if !borrowed && let Operand::Var(v) = o {

@@ -112,8 +112,8 @@ fn main() {
   }
 }
 "#,
-        36971,
-        0xe080_6e8e_8a4e_2d1c,
+        36979,
+        0x2d9f_35a8_b2d2_bd10,
     ),
     (
         "state_and_options",
@@ -132,8 +132,8 @@ fn main() {
   dbg(String.from_code_point(65))
 }
 "#,
-        16106,
-        0x8ee5_fb28_dee7_7aaa,
+        16024,
+        0x2869_b496_42b5_1381,
     ),
     (
         "numeric",
@@ -247,5 +247,5 @@ fn main() {
     );
     wasmparser::validate(&output.module).expect("the inline-array module is valid");
     // The C2 profitability rule changes the borrows of the call sites in this program.
-    check([("inline_array", output.module, 16164, 0xc7a1_3eee_ca1b_c969)]);
+    check([("inline_array", output.module, 16047, 0xd88e_4e90_4dd9_cf1c)]);
 }

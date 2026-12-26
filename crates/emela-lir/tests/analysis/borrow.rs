@@ -732,3 +732,181 @@ fn an_unused_parameter_is_borrowable() {
     });
     assert_eq!(fx.params(id), vec![true], "no use takes the reference");
 }
+
+#[test]
+fn a_read_only_traversal_loop_is_borrowable() {
+    let mut fx = Fixture::new();
+    let list = fx.list_pair;
+    let (id, _) = fx.build("len", |b| {
+        b.set_ret(TypeId::INT);
+        let xs = b.param("xs", list);
+        let r = b.var("r", TypeId::INT);
+        let cur = b.var("cur", list);
+        let n = b.var("n", TypeId::INT);
+        b.loop_(Some(r), vec![(cur, xs.into()), (n, int(0))], |b| {
+            let empty = b.assign("empty", TypeId::BOOL, Value::ListIsEmpty(cur));
+            let step = b.var("step", TypeId::INT);
+            b.if_(
+                Some(step),
+                empty,
+                |b| b.term(Term::Yield(Some(n.into()))),
+                |b| {
+                    let tail = b.assign("tail", list, Value::ListTail(cur));
+                    let next = b.assign(
+                        "next",
+                        TypeId::INT,
+                        Value::Prim {
+                            op: emela_lir::PrimOp::Add,
+                            ty: emela_lir::PrimTy::I32,
+                            args: vec![n.into(), int(1)],
+                        },
+                    );
+                    b.term(Term::Recur(vec![tail.into(), next.into()]));
+                },
+            );
+            b.term(Term::Yield(Some(step.into())));
+        });
+        b.term(Term::Return(Some(r.into())));
+    });
+    assert_eq!(fx.params(id), vec![true]);
+}
+
+#[test]
+fn a_loop_that_yields_its_loop_variable_is_not_borrowable() {
+    let mut fx = Fixture::new();
+    let list = fx.list_pair;
+    let (id, _) = fx.build("drop_n", |b| {
+        b.set_ret(list);
+        let xs = b.param("xs", list);
+        let r = b.var("r", list);
+        let cur = b.var("cur", list);
+        b.loop_(Some(r), vec![(cur, xs.into())], |b| {
+            let empty = b.assign("empty", TypeId::BOOL, Value::ListIsEmpty(cur));
+            let step = b.var("step", list);
+            b.if_(
+                Some(step),
+                empty,
+                |b| b.term(Term::Yield(Some(cur.into()))),
+                |b| {
+                    let tail = b.assign("tail", list, Value::ListTail(cur));
+                    b.term(Term::Recur(vec![tail.into()]));
+                },
+            );
+            b.term(Term::Yield(Some(step.into())));
+        });
+        b.term(Term::Return(Some(r.into())));
+    });
+    assert_eq!(fx.params(id), vec![false]);
+}
+
+#[test]
+fn a_loop_that_swaps_two_variables_on_recur_is_not_borrowable() {
+    let mut fx = Fixture::new();
+    let list = fx.list_pair;
+    let (id, _) = fx.build("swap", |b| {
+        b.set_ret(TypeId::INT);
+        let xs = b.param("xs", list);
+        let ys = b.param("ys", list);
+        let r = b.var("r", TypeId::INT);
+        let a = b.var("a", list);
+        let b_var = b.var("b", list);
+        b.loop_(Some(r), vec![(a, xs.into()), (b_var, ys.into())], |b| {
+            let empty = b.assign("empty", TypeId::BOOL, Value::ListIsEmpty(a));
+            let step = b.var("step", TypeId::INT);
+            b.if_(
+                Some(step),
+                empty,
+                |b| b.term(Term::Yield(Some(int(0)))),
+                |b| b.term(Term::Recur(vec![b_var.into(), a.into()])),
+            );
+            b.term(Term::Yield(Some(step.into())));
+        });
+        b.term(Term::Return(Some(r.into())));
+    });
+    assert_eq!(fx.params(id), vec![false, false]);
+}
+
+#[test]
+fn a_loop_containing_a_suspension_is_not_borrowable() {
+    let mut fx = Fixture::new();
+    let list = fx.list_pair;
+    let (id, _) = fx.build("suspend_loop", |b| {
+        b.set_suspends();
+        b.set_ret(TypeId::INT);
+        let xs = b.param("xs", list);
+        let r = b.var("r", TypeId::INT);
+        let cur = b.var("cur", list);
+        b.loop_(Some(r), vec![(cur, xs.into())], |b| {
+            let empty = b.assign("empty", TypeId::BOOL, Value::ListIsEmpty(cur));
+            let step = b.var("step", TypeId::INT);
+            b.if_(
+                Some(step),
+                empty,
+                |b| b.term(Term::Yield(Some(int(0)))),
+                |b| {
+                    let tail = b.assign("tail", list, Value::ListTail(cur));
+                    b.stmt(Stmt::Let {
+                        dst: None,
+                        value: Value::Runtime {
+                            op: emela_lir::RuntimeOp::Yield,
+                            args: Vec::new(),
+                        },
+                        on_defect: None,
+                        on_suspend: Some(Suspend {
+                            state: 0,
+                            saved: vec![tail],
+                        }),
+                    });
+                    b.term(Term::Recur(vec![tail.into()]));
+                },
+            );
+            b.term(Term::Yield(Some(step.into())));
+        });
+        b.term(Term::Return(Some(r.into())));
+    });
+    assert_eq!(fx.params(id), vec![false]);
+}
+
+#[test]
+fn nested_read_only_loops_are_borrowable() {
+    let mut fx = Fixture::new();
+    let list = fx.list_pair;
+    let (id, _) = fx.build("nested", |b| {
+        b.set_ret(TypeId::INT);
+        let xs = b.param("xs", list);
+        let r = b.var("r", TypeId::INT);
+        let outer = b.var("outer", list);
+        b.loop_(Some(r), vec![(outer, xs.into())], |b| {
+            let empty = b.assign("empty", TypeId::BOOL, Value::ListIsEmpty(outer));
+            let step = b.var("step", TypeId::INT);
+            b.if_(
+                Some(step),
+                empty,
+                |b| b.term(Term::Yield(Some(int(0)))),
+                |b| {
+                    let inner_r = b.var("inner_r", TypeId::INT);
+                    let inner = b.var("inner", list);
+                    b.loop_(Some(inner_r), vec![(inner, outer.into())], |b| {
+                        let ie = b.assign("ie", TypeId::BOOL, Value::ListIsEmpty(inner));
+                        let is = b.var("is", TypeId::INT);
+                        b.if_(
+                            Some(is),
+                            ie,
+                            |b| b.term(Term::Yield(Some(int(0)))),
+                            |b| {
+                                let it = b.assign("it", list, Value::ListTail(inner));
+                                b.term(Term::Recur(vec![it.into()]));
+                            },
+                        );
+                        b.term(Term::Yield(Some(is.into())));
+                    });
+                    let tail = b.assign("tail", list, Value::ListTail(outer));
+                    b.term(Term::Recur(vec![tail.into()]));
+                },
+            );
+            b.term(Term::Yield(Some(step.into())));
+        });
+        b.term(Term::Return(Some(r.into())));
+    });
+    assert_eq!(fx.params(id), vec![true]);
+}

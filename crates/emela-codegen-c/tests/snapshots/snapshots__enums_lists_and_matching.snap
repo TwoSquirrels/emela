@@ -31,6 +31,7 @@ static void e0_main(void) {
   v2 = em_cons((em_word){.p = v1}, true, v2);
   v2 = em_cons((em_word){.p = v0}, true, v2);
   v3 = e2_count(v2);
+  em_drop(v2);
   v4 = em_int_to_string(v3);
   e1_print(v4);
   if (em_defect != NULL) {
@@ -65,25 +66,19 @@ static int32_t e2_count(em_ref v0) {
     {
       v2 = (v1 == NULL);
       if (v2) {
-        em_drop(v1);
         v7 = 0;
         goto s7_end;
       } else {
         v3 = v1->slots[0].p;
-        em_dup(v3);
         v4 = v1->slots[1].p;
-        em_dup(v4);
-        em_drop(v1);
         switch (em_tag(v3)) {
         case 0: {
-          em_drop(v3);
           v5 = e2_count(v4);
           v6 = em_iadd(1, v5);
           v7 = v6;
           goto s7_end;
         }
         case 1: {
-          em_drop(v3);
           {
             em_ref t0 = v4;
             v1 = t0;

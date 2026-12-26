@@ -142,7 +142,9 @@ fn main() {
     assert_eq!(none.rc_pairs, 0);
     assert_eq!(none.sra_tuples, 0);
     assert!(stats.rc_pairs > 0, "{stats:?}");
-    // The passes off leave every reference counting statement of the default in place.
+    // The passes off leave every reference counting statement of the default in place. Removing
+    // `drop` can collapse a one-line block or landing into `{}` or `{ term }`, so compare tokens
+    // rather than line breaks.
     let without_refs = |m: &Module| {
         emela_lir::dump(m)
             .lines()
@@ -150,8 +152,10 @@ fn main() {
                 let t = l.trim_start();
                 !t.starts_with("dup ") && !t.starts_with("drop ")
             })
+            .flat_map(|l| l.split_whitespace())
             .collect::<Vec<_>>()
-            .join("\n")
+            .join(" ")
+            .replace("{ }", "{}")
     };
     assert_ne!(emela_lir::dump(&off), emela_lir::dump(&on));
     assert_eq!(without_refs(&off), without_refs(&on));

@@ -131,8 +131,10 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::ir::{Callee, FnId, Function, Module, Operand, Stage, Stmt, Value, VarId};
-use crate::opt::analysis::borrow;
+use crate::heap::rc::{borrows_from_roots, counted, loop_bases, view_bases};
+use crate::heap::suspend::children;
+use crate::ir::{Callee, FnId, Function, Module, Operand, SeqId, Stage, Stmt, Term, Value, VarId};
+use crate::opt::analysis::{borrow, liveness};
 
 /// What [`insert_borrow_signature`] wrote: how many functions and parameter slots got a borrowed
 /// signature, and how many direct-call positions reference counting now treats as borrowed.
@@ -268,6 +270,7 @@ pub fn insert_borrow_signature(m: &mut Module) -> BorrowReport {
         }
     }
     clear_borrows_that_save_nothing(m, &ids, &mut signatures);
+    write_signatures(m, &ids, &signatures);
     let mut report = BorrowReport::default();
     for id in ids {
         let Some(borrowed) = signatures.get(&id) else {
@@ -276,9 +279,6 @@ pub fn insert_borrow_signature(m: &mut Module) -> BorrowReport {
         if borrowed.contains(&true) {
             report.functions += 1;
             report.params += borrowed.iter().filter(|&&b| b).count() as u32;
-            m.functions[id].borrowed = borrowed.clone();
-        } else {
-            m.functions[id].borrowed.clear();
         }
     }
     report.args = borrowed_args(m);
@@ -316,10 +316,11 @@ fn clear_borrows_that_save_nothing(
     ids: &[FnId],
     signatures: &mut FxHashMap<FnId, Vec<bool>>,
 ) {
+    let live = liveness::analyze(m).known();
     // `value_uses` reads the tentative signatures to decide which call arguments are consumed.
     write_signatures(m, ids, signatures);
     loop {
-        let justified = justified_by_callers(m, ids, signatures);
+        let callers = justified_by_callers(m, ids, signatures, live.as_ref());
         let mut to_clear: Vec<(FnId, Vec<usize>)> = Vec::new();
         for &id in ids {
             let f = &m.functions[id];
@@ -332,26 +333,53 @@ fn clear_borrows_that_save_nothing(
             if !sig.contains(&true) {
                 continue;
             }
-            let (consumed, bases) = consumed_and_views(m, f);
+            let (consumed, real_views, chain_bases) = consumed_and_views(m, f);
             let clear: Vec<usize> = f
                 .params
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| sig.get(i) == Some(&true))
                 .filter(|&(i, &p)| {
-                    let views: Vec<VarId> = bases
-                        .keys()
-                        .copied()
-                        .filter(|&view| reaches_base(&bases, view, p))
-                        .collect();
-                    // A view the callee reads and keeps: borrowing removes its `dup`/`drop`.
-                    if views.iter().any(|view| !consumed.contains(view)) {
+                    let mut direct_views = 0usize;
+                    let mut direct_unconsumed = false;
+                    let mut loop_views = 0usize;
+                    let mut loop_unconsumed = 0usize;
+                    let mut loop_consumed = 0usize;
+                    for &view in real_views.keys() {
+                        if reaches_base(&real_views, view, p) {
+                            direct_views += 1;
+                            if !consumed.contains(&view) {
+                                direct_unconsumed = true;
+                            }
+                        } else if reaches_base(&chain_bases, view, p) {
+                            loop_views += 1;
+                            if consumed.contains(&view) {
+                                loop_consumed += 1;
+                            } else {
+                                loop_unconsumed += 1;
+                            }
+                        }
+                    }
+                    // A non-loop view the callee reads and keeps: borrowing removes its
+                    // `dup`/`drop`.
+                    if direct_unconsumed {
+                        return false;
+                    }
+                    // A borrowed loop keeps the traversed structure alive until exit. When a
+                    // caller keeps the argument alive anyway (`loop_kept`), owning could not free
+                    // cells while walking. Otherwise, borrowing pays off when no counted child
+                    // view is consumed and there is at least one unconsumed view beyond the single
+                    // advancing pointer (`>= 2`).
+                    if loop_unconsumed > 0
+                        && (callers.loop_kept.contains(&(id, i))
+                            || (loop_consumed == 0 && loop_unconsumed >= 2))
+                    {
                         return false;
                     }
                     // A caller passes a value it does not own, and the callee stores nothing read
                     // out of the parameter (a stored view is what the owned convention lets
                     // Perceus reuse in place): borrowing removes the caller's `dup`.
-                    !(views.is_empty() && justified.contains(&(id, i)))
+                    !(direct_views == 0 && loop_views == 0 && callers.non_owned.contains(&(id, i)))
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -373,23 +401,30 @@ fn clear_borrows_that_save_nothing(
     }
 }
 
-/// The borrowed positions that some caller passes a value it does not own: one of its counted
-/// views, or one of its own borrowed parameters. Under the owned convention that caller would
-/// `dup` the argument for the call, so the borrow removes a `dup`/`drop` pair at that call site
-/// even when the callee reads no view out of the parameter.
+struct CallerJustification {
+    /// Borrowed positions passed a value the caller does not own (a view, a borrowed loop
+    /// variable, or a borrowed parameter).
+    non_owned: FxHashSet<(FnId, usize)>,
+    /// Superset of `non_owned` that also includes owned arguments staying live after the call (or
+    /// passed twice to the same call).
+    loop_kept: FxHashSet<(FnId, usize)>,
+}
+
 fn justified_by_callers(
     m: &Module,
     ids: &[FnId],
     signatures: &FxHashMap<FnId, Vec<bool>>,
-) -> FxHashSet<(FnId, usize)> {
-    let mut out = FxHashSet::default();
+    live: Option<&liveness::LiveSets>,
+) -> CallerJustification {
+    let mut non_owned = FxHashSet::default();
+    let mut loop_kept = FxHashSet::default();
     for &caller_id in ids {
         let caller = &m.functions[caller_id];
         if caller.body.is_none() {
             continue;
         }
         let views = view_bases(caller);
-        for (_, stmt) in caller.stmts.iter() {
+        for (stmt_id, stmt) in caller.stmts.iter() {
             let Stmt::Let {
                 value:
                     Value::Call {
@@ -405,6 +440,7 @@ fn justified_by_callers(
             let Some(sig) = signatures.get(g) else {
                 continue;
             };
+            let after = live.and_then(|sets| liveness::live_after(sets, caller_id, stmt_id));
             let start = usize::from(m.functions[*g].env.is_some());
             for (i, arg) in args.iter().enumerate().skip(start) {
                 let Operand::Var(v) = arg else {
@@ -413,52 +449,111 @@ fn justified_by_callers(
                 if sig.get(i) != Some(&true) || !crate::heap::rc::counted(caller, *v) {
                     continue;
                 }
-                if views.contains_key(v) || !caller_owns(signatures, caller_id, caller, *v) {
-                    out.insert((*g, i));
+                let not_owned = views.contains_key(v)
+                    || caller.borrowed_loops.contains(v)
+                    || !caller_owns(signatures, caller_id, caller, *v);
+                if not_owned {
+                    non_owned.insert((*g, i));
+                    loop_kept.insert((*g, i));
+                    continue;
+                }
+                let live_after = after.is_some_and(|s| s.contains(v));
+                let repeated = args
+                    .iter()
+                    .filter(|o| matches!(o, Operand::Var(x) if x == v))
+                    .count()
+                    > 1;
+                if live_after || repeated {
+                    loop_kept.insert((*g, i));
                 }
             }
         }
     }
-    out
-}
-
-/// The counted views of `f` and, for each, the variable it reads its value out of.
-fn view_bases(f: &Function) -> FxHashMap<VarId, VarId> {
-    let mut bases = FxHashMap::default();
-    for (_, stmt) in f.stmts.iter() {
-        let Stmt::Let {
-            dst: Some(d),
-            value,
-            ..
-        } = stmt
-        else {
-            continue;
-        };
-        if crate::heap::rc::counted(f, *d)
-            && let Some(base) = crate::heap::rc::view_base(f, value)
-        {
-            bases.insert(*d, base);
-        }
+    CallerJustification {
+        non_owned,
+        loop_kept,
     }
-    bases
 }
 
-/// The counted variables a use of `f` consumes, and its counted views ([`view_bases`]).
-fn consumed_and_views(m: &Module, f: &Function) -> (FxHashSet<VarId>, FxHashMap<VarId, VarId>) {
+/// The counted variables a use of `f` consumes, its counted views, and the combined base map
+/// (views plus borrowed loop variables linked to their initial values).
+fn consumed_and_views(
+    m: &Module,
+    f: &Function,
+) -> (
+    FxHashSet<VarId>,
+    FxHashMap<VarId, VarId>,
+    FxHashMap<VarId, VarId>,
+) {
     let mut consumed = FxHashSet::default();
-    for (_, stmt) in f.stmts.iter() {
-        if let Stmt::Let { value, .. } = stmt {
-            crate::heap::rc::value_uses(m, f, value, &mut |v, mode| {
-                if mode == crate::heap::rc::Mode::Consume {
-                    consumed.insert(v);
+    if let Some(body) = f.body {
+        collect_consumed(m, f, body, None, &mut consumed);
+    }
+    let real_views = view_bases(f);
+    let mut chain_bases = real_views.clone();
+    chain_bases.extend(loop_bases(f, &f.borrowed_loops));
+    (consumed, real_views, chain_bases)
+}
+
+fn collect_consumed(
+    m: &Module,
+    f: &Function,
+    seq: SeqId,
+    loop_borrowed: Option<&[bool]>,
+    consumed: &mut FxHashSet<VarId>,
+) {
+    let s = &f.seqs[seq];
+    for &id in &s.stmts {
+        let stmt = &f.stmts[id];
+        match stmt {
+            Stmt::Let { value, .. } => {
+                crate::heap::rc::value_uses(m, f, value, &mut |v, mode| {
+                    if mode == crate::heap::rc::Mode::Consume {
+                        consumed.insert(v);
+                    }
+                });
+                for c in children(stmt) {
+                    collect_consumed(m, f, c, loop_borrowed, consumed);
                 }
-            });
+            }
+            Stmt::Loop {
+                vars, inits, body, ..
+            } => {
+                let inner_borrowed: Vec<bool> =
+                    vars.iter().map(|v| f.borrowed_loops.contains(v)).collect();
+                for (init, &borrowed) in inits.iter().zip(&inner_borrowed) {
+                    if !borrowed
+                        && let Operand::Var(v) = init
+                        && counted(f, *v)
+                    {
+                        consumed.insert(*v);
+                    }
+                }
+                collect_consumed(m, f, *body, Some(&inner_borrowed), consumed);
+            }
+            _ => {
+                for c in children(stmt) {
+                    collect_consumed(m, f, c, loop_borrowed, consumed);
+                }
+            }
         }
     }
-    for (_, seq) in f.seqs.iter() {
-        consumed.extend(crate::heap::rc::term_consumes(f, &seq.term));
+    match &s.term {
+        Term::Recur(args) => {
+            for (k, arg) in args.iter().enumerate() {
+                if !loop_borrowed
+                    .and_then(|b| b.get(k))
+                    .copied()
+                    .unwrap_or(false)
+                    && let Operand::Var(v) = arg
+                    && counted(f, *v)
+                {
+                    consumed.insert(*v);
+                }
+            }
+        }
+        term => consumed.extend(crate::heap::rc::term_consumes(f, term)),
     }
-    (consumed, view_bases(f))
 }
 
 /// Whether the base chain of `view` reaches `param` through the counted views in `bases`.
@@ -478,15 +573,53 @@ fn reaches_base(bases: &FxHashMap<VarId, VarId>, mut view: VarId, param: VarId) 
     false
 }
 
-/// Writes the tentative signatures into the module, so that [`crate::heap::rc::value_uses`] reads the
-/// call-site modes of the current round.
+/// Writes the tentative signatures and borrowed loop variables into the module, so that
+/// [`crate::heap::rc::value_uses`] and [`consumed_and_views`] read the modes of the current round.
 fn write_signatures(m: &mut Module, ids: &[FnId], signatures: &FxHashMap<FnId, Vec<bool>>) {
     for &id in ids {
         match signatures.get(&id) {
             Some(sig) if sig.contains(&true) => m.functions[id].borrowed = sig.clone(),
             _ => m.functions[id].borrowed.clear(),
         }
+        m.functions[id].borrowed_loops.clear();
     }
+    for &id in ids {
+        let loops = compute_borrowed_loops(m, &m.functions[id], signatures);
+        m.functions[id].borrowed_loops = loops;
+    }
+}
+
+/// The loop variables of `f` that borrow from a borrowed parameter (or non-frame-saved closure
+/// environment) under the tentative `signatures`.
+fn compute_borrowed_loops(
+    m: &Module,
+    f: &Function,
+    signatures: &FxHashMap<FnId, Vec<bool>>,
+) -> FxHashSet<VarId> {
+    if f.body.is_none() {
+        return FxHashSet::default();
+    }
+    let views = view_bases(f);
+    let (_, candidates) = borrow::borrowable_loops(m, f, signatures);
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let borrowed_roots: FxHashSet<VarId> = f
+        .params
+        .iter()
+        .copied()
+        .filter(|&p| {
+            crate::heap::rc::borrowed_param(f, p) && !crate::heap::rc::saved_by_a_frame(f, p)
+        })
+        .collect();
+    if borrowed_roots.is_empty() {
+        return FxHashSet::default();
+    }
+    let l_bases = loop_bases(f, &candidates);
+    candidates
+        .into_iter()
+        .filter(|&v| borrows_from_roots(v, &borrowed_roots, &views, &l_bases))
+        .collect()
 }
 
 /// Whether `v` is owned by `caller` at the call that uses it: a local, a frame-owned parameter, or

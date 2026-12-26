@@ -27,7 +27,6 @@ export fn main() -> ref (List[Int]) defects {
   t%9: ref (List[Int]) = list[1, 2]
   f%10: ref (fn(Int) -> Int ev) = make_closure main$closure0[]
   t%11: ref (List[Int]) = call List.map[Int, Int, {}, {}](t%9, f%10) on_defect { unwind }
-  dup t%11
   s%12: ref (String) = call show$List[Int](t%11)
   runtime debug_print(s%12)
   drop s%12
