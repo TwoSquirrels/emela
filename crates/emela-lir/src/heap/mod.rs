@@ -31,4 +31,5 @@ pub use defects::{
     builtin_call_may_defect, builtin_may_defect, explicit_defects, fiber_may_defect,
 };
 pub use rc::insert_rc;
+pub(crate) use rc::view_base;
 pub use suspend::{may_suspend, state_machines};

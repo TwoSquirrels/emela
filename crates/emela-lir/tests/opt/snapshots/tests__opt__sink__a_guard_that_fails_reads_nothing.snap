@@ -1,0 +1,35 @@
+---
+source: crates/emela-lir/tests/opt/sink.rs
+expression: "check_heap(self::flow(GUARDED))"
+---
+fn f(t%0: ref (Tree), heavy%1: i32 (Bool)) -> i32 (Int) {
+  t%7: i32 (Int) = block 'match%0 {
+    block 'next%1 {
+      switch tag(t%0) {
+        case Tree.Node {
+          if heavy%1 {
+            x%2: i32 (Int) = field t%0 Tree.Node.size#0
+            x%3: ref (Tree) = field t%0 Tree.Node.left#1
+            dup x%3
+            x%4: ref (Tree) = field t%0 Tree.Node.right#2
+            dup x%4
+            drop t%0
+            t%5: i32 (Int) = call use2(x%3, x%4)
+            t%6: i32 (Int) = t%5 +[i32] x%2
+            break 'match%0(t%6)
+          } else {
+            drop t%0
+          }
+          break 'next%1
+        }
+        default {
+          drop t%0
+          break 'next%1
+        }
+      }
+      unreachable
+    }
+    break 'match%0(0)
+  }
+  return t%7
+}

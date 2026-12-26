@@ -1,0 +1,114 @@
+# What a pattern binds is read where it is used: a binding that only the body of an arm uses is not
+# read before the guard. The guards here also print, suspend, release and stop the program, so that
+# their order is in the output.
+
+enum Tree {
+  Leaf
+  Node(size: Int, name: String, left: Tree, right: Tree)
+}
+  derive Show
+
+fn node(name: String, left: Tree, right: Tree) -> Tree {
+  Node(size: size(left) + size(right) + 1, name:, left:, right:)
+}
+
+fn size(t: Tree) -> Int {
+  t match {
+    Leaf            -> 0
+    Node(size:, ..) -> size
+  }
+}
+
+fn say(what: String, answer: Bool) -> Bool {
+  dbg(what)
+  answer
+}
+
+# The arms use different fields.
+fn pick(t: Tree, a: Bool, b: Bool) -> String {
+  t match {
+    Node(left:, ..) where a                                -> "left #{left}"
+    Node(right:, name:, ..) where say("second #{name}", b) -> "right #{right} of #{name}"
+    Node(name:, left: Node(name: inner, right:, ..), ..) where size(right) > 0 -> {
+      "#{name} over #{inner} over #{right}"
+    }
+    Node(..)                                               -> "node"
+    Leaf                                                   -> "leaf"
+  }
+}
+
+fn pairs(p: (String, (List[Int], String)), n: Int) -> String {
+  p match {
+    (a, (xs, _)) where n > 2             -> "#{a} #{xs}"
+    (_, ([x, y, ..rest], b)) where x < y -> "#{x} #{y} #{rest} #{b}"
+    (_, (_, b))                          -> b
+  }
+}
+
+error Bad(code: Int, notes: List[String])
+
+fn bad(code: Int) -> String fails Bad {
+  fail Bad(code:, notes: ["a", "b#{code}"])
+}
+
+fn caught(code: Int) -> String fails Bad {
+  bad(code) escape {
+    Bad(code: c, notes:) where say("code #{c}", c > 1) -> "many #{notes}"
+    Bad(code: 1, notes: [_, ..rest])                   -> "one #{rest}"
+  }
+}
+
+effect Gate {
+  suspend fn open(name: String) -> Bool
+}
+
+handler Named(only: String): Gate {
+  init(only: String) { Self(only:) }
+  release { dbg("released #{self.only}") }
+  suspend fn open(name, resume) { resume(name == self.only) }
+}
+
+fn opens(name: String) -> Bool {
+  with Named("b") {
+    gate <- Gate
+    gate.open(name)
+  }
+}
+
+# The guard suspends and has a release of its own.
+fn releases(t: Tree) -> String {
+  t match {
+    Node(left:, name:, ..) where opens(name) -> "in #{left}"
+    Node(right:, ..)                         -> "out #{right}"
+    Leaf                                     -> "leaf"
+  }
+}
+
+# The guard stops the program with the node alive.
+fn divides(t: Tree, n: Int) -> String {
+  t match {
+    Node(left:, right:, ..) where 10 / n > 1 -> "#{left} #{right}"
+    _                                        -> "other"
+  }
+}
+
+fn main() {
+  small = node("yes", Leaf, node("r", Leaf, Leaf))
+  big = node("b", small, node("stop", Leaf, small))
+  dbg(pick(big, True, True))
+  dbg(pick(big, False, True))
+  dbg(pick(big, False, False))
+  dbg(pick(small, False, False))
+  dbg(pick(Leaf, True, True))
+  p = ("p", ([1, 2, 3], "q"))
+  dbg([pairs(p, 3), pairs(p, 1), pairs(("p", ([2, 1], "z")), 1), pairs(("p", ([], "e")), 0)])
+  dbg(caught(2) escape { Bad(code:, ..) -> "rest #{code}" })
+  dbg(caught(1) escape { Bad(code:, ..) -> "rest #{code}" })
+  dbg(caught(0) escape { Bad(notes:, ..) -> "rest #{notes}" })
+  dbg([releases(small), releases(big)])
+  with Named("last") {
+    dbg(divides(small, 2))
+    dbg(divides(small, 0))
+    ()
+  }
+}

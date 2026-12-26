@@ -9,5 +9,6 @@ mod drop_spec;
 mod frame_prune;
 mod rc_borrow;
 mod reuse;
+mod sink;
 mod sra;
 mod sra_records;

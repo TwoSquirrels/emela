@@ -1,0 +1,24 @@
+exit: 101
+--- stdout
+--- stderr
+"left Node(size: 2, name: \"yes\", left: Leaf, right: Node(size: 1, name: \"r\", left: Leaf, right: Leaf))"
+"second b"
+"right Node(size: 3, name: \"stop\", left: Leaf, right: Node(size: 2, name: \"yes\", left: Leaf, right: Node(size: 1, name: \"r\", left: Leaf, right: Leaf))) of b"
+"second b"
+"b over yes over Node(size: 1, name: \"r\", left: Leaf, right: Leaf)"
+"second yes"
+"node"
+"leaf"
+["p [1, 2, 3]", "1 2 [3] q", "z", "e"]
+"code 2"
+"many [\"a\", \"b2\"]"
+"code 1"
+"one [\"b1\"]"
+"code 0"
+"rest [\"a\", \"b0\"]"
+"released b"
+"released b"
+["out Node(size: 1, name: \"r\", left: Leaf, right: Leaf)", "in Node(size: 2, name: \"yes\", left: Leaf, right: Node(size: 1, name: \"r\", left: Leaf, right: Leaf))"]
+"Leaf Node(size: 1, name: \"r\", left: Leaf, right: Leaf)"
+"released last"
+defect: division by zero
