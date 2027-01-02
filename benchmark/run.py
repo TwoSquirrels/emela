@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
+LAUNCH = BUILD / "launch"
 CC = os.environ.get("EMELA_CC", "").strip() or "cc"
 WASMTIME = os.environ.get("EMELA_WASMTIME") or "wasmtime"
 # The flags `emela build --target native` gives the C compiler (CC_FLAGS of emela-driver).
@@ -22,19 +23,30 @@ SIZES = {
     "fannkuch-redux": [8, 9, 10],
     "binary-trees": [12, 14, 16],
 }
+# Programs that do nothing, measured for their startup. The problems open `Process`, which alone makes
+# JS load more modules, so their startup is that of `empty-process` in the languages that have it.
+STARTUP = ["empty", "empty-process"]
 # Builds known to fail: `--bmf` leaves them out instead of stopping.
 # n-body needs the external function `sqrt`, which the wasm target does not have.
 KNOWN_FAILURES = {("n-body", "emela-wasm")}
 LANGS = ["c", "c-fast", "js", "emela-native", "emela-js", "emela-wasm"]
 
 
-def build(problem, lang):
+def has_source(problem, lang):
+    main = {"c": "c/main.c", "c-fast": "c/main.c", "js": "js/main.mjs"}.get(lang, "emela/src/main.emel")
+    return (ROOT / "problems" / problem / main).exists()
+
+
+def build(problem, lang, alloc_stats=False):
     """Returns (command, seconds, bytes, error). The command lacks the size."""
-    src, out = ROOT / "problems" / problem, BUILD / problem / lang
+    src, out = ROOT / "problems" / problem, BUILD / problem / (lang + "-alloc-stats" * alloc_stats)
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     if lang == "js":
         return ["node", str(src / "js/main.mjs")], None, None, None
+    env = dict(os.environ)
+    if alloc_stats:
+        env["EMELA_CC_ARGS"] = env.get("EMELA_CC_ARGS", "") + " -DEMELA_ALLOC_STATS"
     if lang in ("c", "c-fast"):
         flags = C_FLAGS if lang == "c" else C_FAST_FLAGS
         artifact = out / "main"
@@ -45,27 +57,42 @@ def build(problem, lang):
         artifact = out / {"native": "main", "js": "main.mjs", "wasm": "main.wasm"}[target]
         run = {"native": [], "js": ["node"], "wasm": [WASMTIME, "run", "-S", "p3=y"]}[target] + [str(artifact)]
     start = time.perf_counter()
-    done = subprocess.run(build_cmd, capture_output=True, text=True)
+    done = subprocess.run(build_cmd, capture_output=True, text=True, env=env)
     seconds = time.perf_counter() - start
     if done.returncode != 0:
         return None, seconds, None, (done.stderr or done.stdout).strip().splitlines()[0]
-    return run, seconds, artifact.stat().st_size, None
+    # The JS target also writes the runtime and the host modules that `main.mjs` imports.
+    files = out.rglob("*.mjs") if lang == "emela-js" else [artifact]
+    return run, seconds, sum(f.stat().st_size for f in files), None
+
+
+def build_launcher():
+    BUILD.mkdir(exist_ok=True)
+    subprocess.run([CC, "-O2", str(ROOT / "launch.c"), "-o", str(LAUNCH)], check=True)
 
 
 def run_once(command):
     """Returns (stdout, wall seconds, CPU seconds, peak bytes)."""
-    with tempfile.TemporaryFile() as out:
-        start = time.perf_counter()
-        child = subprocess.Popen(command, stdout=out)
-        _, status, usage = os.wait4(child.pid, 0)
-        wall = time.perf_counter() - start
-        child.returncode = os.waitstatus_to_exitcode(status)
-        if child.returncode != 0:
-            sys.exit(f"exit code {child.returncode}: {' '.join(command)}")
+    with tempfile.TemporaryFile() as out, tempfile.NamedTemporaryFile() as usage:
+        code = subprocess.run([str(LAUNCH), usage.name, *command], stdout=out).returncode
+        if code != 0:
+            sys.exit(f"exit code {code}: {' '.join(command)}")
         out.seek(0)
-        text = out.read().decode()
-    peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return text, wall, usage.ru_utime + usage.ru_stime, peak
+        wall, cpu, peak = usage.read().split()
+        return out.read().decode(), float(wall), float(cpu), int(peak)
+
+
+def count_allocations(problem, sizes):
+    """Returns the number of objects the native program allocates at each size, which does not vary."""
+    command, _, _, error = build(problem, "emela-native", alloc_stats=True)
+    if error:
+        sys.exit(f"{problem} with allocation statistics: {error}")
+    counts = {}
+    for n in sizes:
+        done = subprocess.run([*command, str(n)], capture_output=True, text=True, check=True)
+        parts = done.stderr.split("emela-alloc-total ")
+        counts[n] = int(parts[1].splitlines()[0]) if len(parts) > 1 else 0
+    return counts
 
 
 def version(*command):
@@ -90,30 +117,40 @@ def summarize(samples):
             "peak": statistics.median(s[2] for s in samples), "samples": walls}
 
 
+def ratio(data, by_lang, lang, control):
+    """The ratio of the medians after subtracting the startup of each. None if there is no control,
+    or if either ends within its startup."""
+    def net(l):
+        empty, process = (data["problems"][p]["runs"]["0"] for p in STARTUP)
+        return by_lang[l]["median"] - (process.get(l) or empty[l])["median"]
+
+    if control not in by_lang or min(net(lang), net(control)) <= 0:
+        return None
+    return net(lang) / net(control)
+
+
 def report(data):
     lines = ["# " + data["date"], ""]
     lines += [f"- {k}: {v}" for k, v in data["env"].items()]
-    lines += [f"- rounds: {data['rounds']}", "", "## Startup (empty program)", "",
-              "| | median ms | peak MB |", "|---|---|---|"]
-    startup = data["startup"]
-    for lang, s in startup.items():
-        lines.append(f"| {lang} | {s['median'] * 1e3:.1f} | {s['peak'] / 1e6:.1f} |")
+    lines += [f"- rounds: {data['rounds']}", "",
+              "`vs C` and `vs JS` are ratios of the medians after subtracting the startup of each: that of "
+              "`empty-process` for Emela, and of `empty` for the others."]
     for problem, p in data["problems"].items():
         lines += ["", f"## {problem}", "",
-                  "`vs C` is the ratio of the medians after subtracting the startup of each.", "",
-                  "| | size | median s | q1–q3 | vs C | peak MB |", "|---|---|---|---|---|---|"]
+                  "| | size | median ms | q1–q3 | vs C | vs JS | peak MB | allocations |",
+                  "|---|---|---|---|---|---|---|---|"]
         for size, by_lang in p["runs"].items():
-            base = by_lang["c"]["median"] - startup["c"]["median"]
             for lang, s in by_lang.items():
-                ratio = (s["median"] - startup[lang]["median"]) / base
-                lines.append(f"| {lang} | {size} | {s['median']:.3f} | {s['q1']:.3f}–{s['q3']:.3f} "
-                             f"| {ratio:.2f} | {s['peak'] / 1e6:.1f} |")
+                ratios = [None if problem in STARTUP else ratio(data, by_lang, lang, c) for c in ("c", "js")]
+                vs_c, vs_js = ("" if r is None else f"{r:.2f}" for r in ratios)
+                lines.append(f"| {lang} | {size} | {s['median'] * 1e3:.1f} | {s['q1'] * 1e3:.1f}–{s['q3'] * 1e3:.1f} "
+                             f"| {vs_c} | {vs_js} | {s['peak'] / 1e6:.1f} | {s.get('allocations', '')} |")
         lines += ["", "| | build s | artifact KB |", "|---|---|---|"]
         for lang, b in p["builds"].items():
             if b["error"]:
                 lines.append(f"| {lang} | not built: {b['error']} | |")
             elif b["seconds"] is not None:
-                lines.append(f"| {lang} | {b['seconds']:.2f} | {b['bytes'] / 1e3:.0f} |")
+                lines.append(f"| {lang} | {b['seconds']:.2f} | {b['bytes'] / 1e3:.1f} |")
     return "\n".join(lines) + "\n"
 
 
@@ -123,25 +160,30 @@ def latency(s):
 
 
 def bmf(data):
-    """The results of Emela in the Bencher Metric Format v1 (https://bencher.dev/bmf.json)."""
-    out, startup = {}, data["startup"]
-    for lang, s in startup.items():
-        if lang.startswith("emela-"):
-            out[f"empty/{lang}"] = [{"measures": {"latency": latency(s), "peak-memory": {"value": s["peak"]}}}]
+    """The results in the Bencher Metric Format v1 (https://bencher.dev/bmf.json)."""
+    out = {}
     for problem, p in data["problems"].items():
-        largest = list(p["runs"])[-1]
-        for size, by_lang in p["runs"].items():
-            for lang, s in by_lang.items():
-                if not lang.startswith("emela-"):
-                    continue
-                measures = {"latency": latency(s), "peak-memory": {"value": s["peak"]}}
-                # At the smaller sizes C ends within milliseconds, and the ratio is mostly noise.
-                if size == largest:
-                    base = by_lang["c"]["median"] - startup["c"]["median"]
-                    measures["vs-c"] = {"value": (s["median"] - startup[lang]["median"]) / base}
-                    measures["artifact-size"] = {"value": p["builds"][lang]["bytes"]}
-                out.setdefault(f"{problem}/{lang}", []).append(
-                    {"parameters": {"size": int(size)}, "measures": measures})
+        for lang, b in p["builds"].items():
+            if lang == "c-fast" or b["error"]:
+                continue
+            emela = lang.startswith("emela-")
+            by_size = {}
+            # What does not depend on the size has no parameter. `build-time` is in seconds.
+            if emela:
+                by_size[None] = {"build-time": {"value": b["seconds"]}, "artifact-size": {"value": b["bytes"]}}
+            for size, by_lang in p["runs"].items():
+                s = by_lang[lang]
+                measures = by_size.setdefault(None if problem in STARTUP else int(size), {})
+                measures |= {"latency": latency(s), "peak-memory": {"value": s["peak"]}}
+                if "allocations" in s:
+                    measures["allocations"] = {"value": s["allocations"]}
+                if emela and problem not in STARTUP:
+                    for control in ("c", "js"):
+                        if (r := ratio(data, by_lang, lang, control)) is not None:
+                            measures[f"vs-{control}"] = {"value": r}
+            out[f"{problem}/{lang}"] = [
+                {"measures": m} if n is None else {"parameters": {"size": n}, "measures": m}
+                for n, m in by_size.items()]
     return out
 
 
@@ -150,8 +192,9 @@ def main():
     ap.add_argument("problems", nargs="*", metavar="problem", help=", ".join(SIZES))
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--sizes", type=int, default=3, help="how many of the sizes, from the smallest")
+    ap.add_argument("--no-c-fast", action="store_true", help="leave out `c-fast`")
     ap.add_argument("--bmf", type=Path, metavar="FILE",
-                    help="also write the results of Emela for Bencher; an unexpected build error is then fatal")
+                    help="also write the results for Bencher; an unexpected build error is then fatal")
     args = ap.parse_args()
     problems = args.problems or list(SIZES)
     if unknown := [p for p in problems if p not in SIZES]:
@@ -165,10 +208,15 @@ def main():
            "c-fast flags": " ".join(C_FAST_FLAGS), "EMELA_CC_ARGS": os.environ.get("EMELA_CC_ARGS", "")}
     data = {"date": datetime.now().strftime("%Y-%m-%d %H:%M"), "env": env, "rounds": args.rounds, "problems": {}}
 
-    jobs, expected = [], {}
-    for problem in ["empty", *problems]:
+    langs = [l for l in LANGS if not (args.no_c_fast and l == "c-fast")]
+    sizes = {**{p: [0] for p in STARTUP}, **{p: SIZES[p][: args.sizes] for p in problems}}
+    build_launcher()
+    jobs = []
+    for problem in sizes:
         builds = {}
-        for lang in LANGS:
+        for lang in langs:
+            if not has_source(problem, lang):
+                continue
             command, seconds, size, error = build(problem, lang)
             builds[lang] = {"seconds": seconds, "bytes": size, "error": error}
             if error:
@@ -176,17 +224,19 @@ def main():
                 if args.bmf and (problem, lang) not in KNOWN_FAILURES:
                     sys.exit(1)
                 continue
-            for n in [0] if problem == "empty" else SIZES[problem][: args.sizes]:
-                jobs.append((problem, n, lang, [*command, str(n)]))
-        if problem != "empty":
-            data["problems"][problem] = {"builds": builds}
+            jobs += [(problem, n, lang, [*command, str(n)]) for n in sizes[problem]]
+        data["problems"][problem] = {"builds": builds}
 
-    # One unmeasured run of each: checks the output against C, and warms the file cache.
+    # One unmeasured run of each: checks the outputs against the first language, and warms the file cache.
+    expected = {}
     for problem, n, lang, command in jobs:
         text = run_once(command)[0]
-        if text != expected.setdefault((problem, n), text):
-            sys.exit(f"{problem} {n}: the output of {lang} differs from that of C")
+        first, first_text = expected.setdefault((problem, n), (lang, text))
+        if text != first_text:
+            sys.exit(f"{problem} {n}: the output of {lang} differs from that of {first}")
     print("outputs agree", file=sys.stderr)
+    allocations = {p: count_allocations(p, sizes[p]) for p in problems
+                   if not data["problems"][p]["builds"]["emela-native"]["error"]}
 
     samples = {}
     for i in range(args.rounds):
@@ -195,11 +245,12 @@ def main():
             samples.setdefault((problem, n, lang), []).append(run_once(command)[1:])
         print(f"round {i + 1}/{args.rounds}", file=sys.stderr)
 
-    data["startup"] = {l: summarize(samples["empty", 0, l]) for l in LANGS if ("empty", 0, l) in samples}
-    for problem in problems:
-        data["problems"][problem]["runs"] = {
-            str(n): {l: summarize(samples[problem, n, l]) for l in LANGS if (problem, n, l) in samples}
-            for n in SIZES[problem][: args.sizes]}
+    for problem, p in data["problems"].items():
+        p["runs"] = {
+            str(n): {l: summarize(samples[problem, n, l]) for l in langs if (problem, n, l) in samples}
+            for n in sizes[problem]}
+        for n, count in allocations.get(problem, {}).items():
+            p["runs"][str(n)]["emela-native"]["allocations"] = count
 
     results = ROOT / "results"
     results.mkdir(exist_ok=True)

@@ -40,19 +40,25 @@ jobs:
       - name: Measure
         run: |
           export PATH="$PWD/target/release:$PATH"
-          python3 benchmark/run.py --bmf bmf.json
+          python3 benchmark/run.py --no-c-fast --bmf bmf.json
           cat benchmark/results/*.md >> "$GITHUB_STEP_SUMMARY"
       - uses: bencherdev/bencher@b3564a105cc070289444e43ff89d9f2350bdcfa8 # v0.6.24
       - name: Send the results to Bencher
         env:
           BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # The runners do not all have the same CPU, and the times differ by up to half between them,
+        # so each CPU is a testbed of its own. Bencher limits the name to 64 characters.
         run: |
+          cpu=$( (grep -m1 '^model name' /proc/cpuinfo || true) | cut -d: -f2 | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's/\((r|tm)\)//g; s/[^a-z0-9]+/-/g; s/^-|-$//g')
+          cpu="${cpu:-$(uname -m)}"
+          testbed=$(echo "ubuntu-latest-$cpu" | cut -c1-64 | sed 's/-$//')
           bencher run \
             --project emela-lang \
             --key "$BENCHER_API_KEY" \
             --branch main \
-            --testbed ubuntu-latest \
+            --testbed "$testbed" \
             --adapter json \
             --file bmf.json \
             --github-actions "$GITHUB_TOKEN"
