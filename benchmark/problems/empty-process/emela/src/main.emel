@@ -1,0 +1,5 @@
+import Std.Process.{Process}
+
+fn main() {
+  with Process() {}
+}
